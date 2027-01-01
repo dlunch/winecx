@@ -7082,9 +7082,22 @@ NTSTATUS WINAPI NtFlushInstructionCache( HANDLE handle, const void *addr, SIZE_T
 
 static kern_return_t (*p_thread_get_register_pointer_values)( thread_t, uintptr_t*, size_t*, uintptr_t* );
 static pthread_once_t tgrpvs_init_once = PTHREAD_ONCE_INIT;
+/* Under Rosetta thread_get_state() was seen never returning while another one or fork() was in progress */
+static pthread_mutex_t tgrpvs_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void tgrpvs_lock(void)
+{
+    pthread_mutex_lock( &tgrpvs_mutex );
+}
+
+static void tgrpvs_unlock(void)
+{
+    pthread_mutex_unlock( &tgrpvs_mutex );
+}
 
 static void tgrpvs_init(void)
 {
+    pthread_atfork( tgrpvs_lock, tgrpvs_unlock, tgrpvs_unlock );
     p_thread_get_register_pointer_values = dlsym( RTLD_DEFAULT, "thread_get_register_pointer_values" );
     if (!p_thread_get_register_pointer_values)
         FIXME( "thread_get_register_pointer_values not supported for NtFlushProcessWriteBuffers\n" );
@@ -7096,20 +7109,18 @@ static void tgrpvs_init(void)
 NTSTATUS WINAPI NtFlushProcessWriteBuffers(void)
 {
     /* Taken from https://github.com/dotnet/runtime/blob/7be37908e5a1cbb83b1062768c1649827eeaceaa/src/coreclr/pal/src/thread/process.cpp#L2799 */
-    static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
     mach_msg_type_number_t count, i;
     thread_act_array_t threads;
 
     pthread_once( &tgrpvs_init_once, tgrpvs_init );
     if (!p_thread_get_register_pointer_values) return STATUS_SUCCESS;
 
-    /* Two threads requesting each other's register values at the same time never return under Rosetta */
-    pthread_mutex_lock( &mutex );
+    pthread_mutex_lock( &tgrpvs_mutex );
 
     /* Get references to all threads of this process */
     if (task_threads( mach_task_self(), &threads, &count ))
     {
-        pthread_mutex_unlock( &mutex );
+        pthread_mutex_unlock( &tgrpvs_mutex );
         return STATUS_SUCCESS;
     }
 
@@ -7124,7 +7135,7 @@ NTSTATUS WINAPI NtFlushProcessWriteBuffers(void)
         mach_port_deallocate( mach_task_self(), threads[i] );
     }
     vm_deallocate( mach_task_self(), (vm_address_t)threads, count * sizeof(threads[0]) );
-    pthread_mutex_unlock( &mutex );
+    pthread_mutex_unlock( &tgrpvs_mutex );
     return STATUS_SUCCESS;
 }
 
